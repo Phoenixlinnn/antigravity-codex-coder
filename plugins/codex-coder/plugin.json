@@ -1,0 +1,5 @@
+{
+  "name": "codex-coder",
+  "description": "Delegate long-horizon and complex coding tasks to OpenAI Codex CLI while keeping ideation, planning, and mandatory diff-based code review in Antigravity.",
+  "repository": "https://github.com/Phoenixlinnn/antigravity-codex-coder"
+}
