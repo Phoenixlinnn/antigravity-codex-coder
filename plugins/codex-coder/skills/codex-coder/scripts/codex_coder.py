@@ -12,6 +12,7 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -199,20 +200,53 @@ def parse_git_status_z(raw: bytes) -> Dict[str, str]:
     return result
 
 
+def _file_sha256(path: Path) -> Optional[str]:
+    try:
+        if not path.is_file():
+            return None
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def list_git_worktrees(cwd: Path) -> List[str]:
+    res = run_git(cwd, ["worktree", "list", "--porcelain"])
+    if res.returncode != 0:
+        return []
+    paths: List[str] = []
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            wt = line[len("worktree "):].strip()
+            if wt:
+                paths.append(str(Path(wt).resolve()))
+    return paths
+
+
 def capture_git_baseline(cwd: Path) -> Dict[str, Any]:
     top = run_git(cwd, ["rev-parse", "--show-toplevel"])
     if top.returncode != 0:
-        return {"git_is_repo": False, "git_root": None, "git_base_head": None, "pre_status": {}}
-    git_root = top.stdout.strip()
+        return {"git_is_repo": False, "git_root": None, "git_base_head": None, "pre_status": {}, "pre_hashes": {}}
+    git_root = str(Path(top.stdout.strip()).resolve())
     head_res = run_git(cwd, ["rev-parse", "HEAD"])
     head = head_res.stdout.strip() if head_res.returncode == 0 else None
-    status_res = run_git(cwd, ["status", "--porcelain=v1", "-uall", "-z"], binary=True)
+    status_res = run_git(Path(git_root), ["status", "--porcelain=v1", "-uall", "-z"], binary=True)
     pre_status = parse_git_status_z(status_res.stdout) if status_res.returncode == 0 else {}
+    pre_hashes: Dict[str, str] = {}
+    root_path = Path(git_root)
+    for rel_path in pre_status:
+        digest = _file_sha256(root_path / rel_path)
+        if digest is not None:
+            pre_hashes[rel_path] = digest
     return {
         "git_is_repo": True,
         "git_root": git_root,
         "git_base_head": head,
         "pre_status": pre_status,
+        "pre_hashes": pre_hashes,
     }
 
 
@@ -272,14 +306,19 @@ def execute_codex_turn(
 ) -> Tuple[int, Optional[str], str, bool, Optional[str]]:
     """Run one `codex exec` or `codex exec resume` turn, streaming JSONL events."""
     events_path.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        cmd_args,
-        cwd=str(cwd),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-    )
+    popen_kwargs: Dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        # Isolate Codex into its own session/process group so terminate_process_tree()
+        # never signals codex_coder.py or its parent shell on POSIX.
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd_args, **popen_kwargs)
     meta["pid"] = proc.pid
     meta["status"] = "running"
     meta["updated_at"] = utc_now_iso()
@@ -450,29 +489,44 @@ def terminate_process_tree(pid: int) -> None:
                 pass
 
 
+def _repo_root_for_diff(meta: Dict[str, Any]) -> Path:
+    wt = meta.get("worktree_path")
+    if wt and Path(wt).is_dir():
+        return Path(wt)
+    return Path(meta.get("git_root") or meta["cwd"])
+
+
 def compute_baseline_diff(meta: Dict[str, Any]) -> Dict[str, Any]:
-    cwd = Path(meta["cwd"])
     if not meta.get("git_is_repo"):
         return {"git_is_repo": False}
-    cur_res = run_git(cwd, ["status", "--porcelain=v1", "-uall", "-z"], binary=True)
+    repo_root = _repo_root_for_diff(meta)
+    cur_res = run_git(repo_root, ["status", "--porcelain=v1", "-uall", "-z"], binary=True)
     cur_status = parse_git_status_z(cur_res.stdout) if cur_res.returncode == 0 else {}
     pre_status: Dict[str, str] = meta.get("pre_status") or {}
+    pre_hashes: Dict[str, str] = meta.get("pre_hashes") or {}
 
     new_or_changed: List[Dict[str, str]] = []
     pre_existing: List[Dict[str, str]] = []
 
     for path_str, xy in sorted(cur_status.items()):
-        entry = {"path": path_str, "status": xy}
+        entry: Dict[str, Any] = {"path": path_str, "status": xy}
         if path_str not in pre_status:
             new_or_changed.append(entry)
         else:
             entry["pre_status"] = pre_status[path_str]
-            pre_existing.append(entry)
+            cur_digest = _file_sha256(repo_root / path_str)
+            pre_digest = pre_hashes.get(path_str)
+            if pre_status[path_str] != xy or (pre_digest is not None and cur_digest != pre_digest):
+                entry["modified_on_dirty"] = True
+                new_or_changed.append(entry)
+            else:
+                pre_existing.append(entry)
 
-    stat_res = run_git(cwd, ["diff", "--stat"])
-    cached_stat_res = run_git(cwd, ["diff", "--cached", "--stat"])
+    stat_res = run_git(repo_root, ["diff", "--stat"])
+    cached_stat_res = run_git(repo_root, ["diff", "--cached", "--stat"])
     return {
         "git_is_repo": True,
+        "git_root": str(repo_root),
         "git_base_head": meta.get("git_base_head"),
         "new_or_changed": new_or_changed,
         "pre_existing_dirty": pre_existing,
@@ -547,6 +601,43 @@ def print_turn_summary(
         print(f"  resume: python \"{Path(__file__).resolve()}\" resume {meta['run_id']} --spec-file <review_md>")
 
 
+def _parse_custom_provider_from_toml(raw_cfg: str) -> Tuple[bool, str]:
+    """Inspect ~/.codex/config.toml for a custom provider that bypasses OpenAI OAuth."""
+    if tomllib is not None:
+        try:
+            cfg = tomllib.loads(raw_cfg)
+        except Exception as exc:
+            return False, f"config.toml parse error: {exc}"
+        provider_key = cfg.get("model_provider")
+        providers = cfg.get("model_providers") or {}
+        if provider_key and isinstance(providers, dict) and provider_key in providers:
+            prov = providers[provider_key]
+            requires_oauth = prov.get("requires_openai_auth", True)
+            has_bearer = bool(prov.get("experimental_bearer_token") or prov.get("env_key"))
+            if not requires_oauth and has_bearer:
+                return True, f"custom provider '{provider_key}' configured (token present, redacted)"
+            if not requires_oauth:
+                return True, f"custom provider '{provider_key}' (requires_openai_auth=false)"
+        return False, "unknown"
+
+    # Python 3.9/3.10 fallback without tomllib: scope to the active [model_providers.<key>] section.
+    m_prov = re.search(r'(?m)^\s*model_provider\s*=\s*["\']([^"\']+)["\']', raw_cfg)
+    if not m_prov:
+        return False, "unknown"
+    provider_key = m_prov.group(1)
+    sec_re = re.compile(
+        rf'(?m)^\s*\[model_providers\.(?:{re.escape(provider_key)}|"{re.escape(provider_key)}"|\'{re.escape(provider_key)}\')\]\s*$'
+    )
+    m_sec = sec_re.search(raw_cfg)
+    if not m_sec:
+        return False, "unknown"
+    next_sec = re.search(r'(?m)^\s*\[', raw_cfg[m_sec.end():])
+    section_body = raw_cfg[m_sec.end():m_sec.end() + next_sec.start()] if next_sec else raw_cfg[m_sec.end():]
+    if re.search(r'(?m)^\s*requires_openai_auth\s*=\s*false\b', section_body):
+        return True, f"custom provider '{provider_key}' (requires_openai_auth=false)"
+    return False, "unknown"
+
+
 def cmd_doctor(_args: argparse.Namespace) -> int:
     cmd_prefix, cmd_info = resolve_codex_command()
     codex_home = get_codex_home()
@@ -571,46 +662,33 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     cache_path = codex_home / "models_cache.json"
     model_found = False
     efforts_str = ""
-    if cache_path.is_file():
-        cache = read_json(cache_path)
-        for m in cache.get("models") or []:
-            if isinstance(m, dict) and m.get("slug") == DEFAULT_MODEL:
-                model_found = True
-                efforts = [str(x.get("effort")) for x in (m.get("supported_reasoning_levels") or []) if isinstance(x, dict)]
-                efforts_str = ", ".join(efforts)
-                break
-    print(f"model_cache: {DEFAULT_MODEL} {'FOUND' if model_found else 'NOT IN CACHE'}" + (f" (efforts: {efforts_str})" if efforts_str else ""))
+    cache_err: Optional[str] = None
+    try:
+        if cache_path.is_file():
+            cache = read_json(cache_path)
+            for m in cache.get("models") or []:
+                if isinstance(m, dict) and m.get("slug") == DEFAULT_MODEL:
+                    model_found = True
+                    efforts = [str(x.get("effort")) for x in (m.get("supported_reasoning_levels") or []) if isinstance(x, dict)]
+                    efforts_str = ", ".join(efforts)
+                    break
+    except OSError as exc:
+        cache_err = str(exc)
+    if cache_err:
+        print(f"model_cache: UNREADABLE ({cache_err})")
+    else:
+        print(f"model_cache: {DEFAULT_MODEL} {'FOUND' if model_found else 'NOT IN CACHE'}" + (f" (efforts: {efforts_str})" if efforts_str else ""))
 
     # Check auth/provider without exposing any secret values
     config_path = codex_home / "config.toml"
     auth_ok = False
     auth_desc = "unknown"
-    if config_path.is_file():
-        raw_cfg = config_path.read_text(encoding="utf-8", errors="replace")
-        if tomllib is not None:
-            try:
-                cfg = tomllib.loads(raw_cfg)
-                provider_key = cfg.get("model_provider")
-                providers = cfg.get("model_providers") or {}
-                if provider_key and isinstance(providers, dict) and provider_key in providers:
-                    prov = providers[provider_key]
-                    requires_oauth = prov.get("requires_openai_auth", True)
-                    has_bearer = bool(prov.get("experimental_bearer_token") or prov.get("env_key"))
-                    if not requires_oauth and has_bearer:
-                        auth_ok = True
-                        auth_desc = f"custom provider '{provider_key}' configured (token present, redacted)"
-                    elif not requires_oauth:
-                        auth_ok = True
-                        auth_desc = f"custom provider '{provider_key}' (requires_openai_auth=false)"
-            except Exception as exc:
-                auth_desc = f"config.toml parse error: {exc}"
-        else:
-            # Python 3.9/3.10 fallback without tomllib
-            m_prov = re.search(r'(?m)^\s*model_provider\s*=\s*"([^"]+)"', raw_cfg)
-            m_no_oauth = re.search(r'(?m)^\s*requires_openai_auth\s*=\s*false\b', raw_cfg)
-            if m_prov and m_no_oauth:
-                auth_ok = True
-                auth_desc = f"custom provider '{m_prov.group(1)}' (requires_openai_auth=false)"
+    try:
+        if config_path.is_file():
+            raw_cfg = config_path.read_text(encoding="utf-8", errors="replace")
+            auth_ok, auth_desc = _parse_custom_provider_from_toml(raw_cfg)
+    except OSError as exc:
+        auth_desc = f"cannot read config.toml ({exc})"
 
     if not auth_ok:
         login_res = subprocess.run(
@@ -710,6 +788,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         cmd_args.append("--worktree")
     cmd_args.append("-")
 
+    pre_worktrees = set(list_git_worktrees(cwd)) if (args.worktree and baseline.get("git_is_repo")) else set()
+
     started = time.monotonic()
     exit_code, thread_id, final_message, _timed_out, error = execute_codex_turn(
         cmd_args=cmd_args,
@@ -725,6 +805,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         timeout_sec=args.timeout,
     )
     elapsed = time.monotonic() - started
+
+    if args.worktree and baseline.get("git_is_repo"):
+        post_worktrees = [w for w in list_git_worktrees(cwd) if w not in pre_worktrees]
+        if post_worktrees:
+            meta["worktree_path"] = post_worktrees[-1]
 
     meta["thread_id"] = thread_id or meta.get("thread_id")
     meta["exit_code"] = exit_code
@@ -772,7 +857,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print("Resume spec/feedback is empty.", file=sys.stderr)
         return 2
 
-    cwd = Path(meta["cwd"])
+    wt = meta.get("worktree_path")
+    cwd = Path(wt) if (wt and Path(wt).is_dir()) else Path(meta["cwd"])
     model = args.model or meta.get("model") or DEFAULT_MODEL
     effort = args.effort or meta.get("effort") or DEFAULT_EFFORT
     sandbox = meta.get("sandbox") or DEFAULT_SANDBOX
@@ -885,7 +971,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
         print(f"Run {args.run_id} cwd ({meta.get('cwd')}) is not a git repository.")
         return 0
 
-    cwd = Path(meta["cwd"])
+    cwd = _repo_root_for_diff(meta)
     info = compute_baseline_diff(meta)
     changed = info.get("new_or_changed") or []
     pre_dirty = info.get("pre_existing_dirty") or []

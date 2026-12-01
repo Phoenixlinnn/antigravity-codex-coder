@@ -77,6 +77,7 @@ Report: (1) files changed and why, (2) exact commands run and pass/fail results,
 
 ### 3. Run Codex
 Launch `run` via `run_command` (`WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 300`).
+Note: `doctor`, `run`, and `resume` require network access (to reach OpenAI/your custom provider) and read/write access to `~/.codex`; when `run_command` is sandboxed, pass `BypassSandbox: true` (or run unsandboxed) so Codex CLI is not blocked.
 Default mode is in-place `--sandbox workspace-write` with pre-run Git baseline tracking. Add `--worktree` only for high-risk broad refactors or parallel isolated tasks.
 
 ```bash
